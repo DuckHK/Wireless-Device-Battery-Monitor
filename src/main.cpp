@@ -138,7 +138,7 @@ bool g_farLeft = false;      // widget at the left end of the taskbar instead of
 bool g_beforeApps = false;   // widget just left of the taskbar apps (menu option, PR #760)
 bool g_keepMouseLastKnown = false;  // with "Hide last known", still show mice (menu option, PR #1422)
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
-std::atomic<DWORD> g_pollIntervalMs{ 60 * 1000 };  // set from the menu, read by the worker thread
+std::atomic<DWORD> g_pollIntervalMs{ 30 * 1000 };  // fixed 30-second battery-level interval
 bool g_trackSince = false, g_trackAwake = false, g_trackEmpty = false;  // "Battery tracking" menu, off by default
 bool g_demo = false;         // --demo (see DemoDevices)
 bool g_trace = false;        // --trace: one line per poll in %TEMP%\wirelessbattery-trace.log (PR #303)
@@ -2722,7 +2722,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_makeRoom = LoadMakeRoom();
     widget::SetMakeRoom(g_makeRoom);
     g_farLeft = LoadFarLeft();
-    g_pollIntervalMs = LoadPollSeconds() * 1000;
+    g_pollIntervalMs = 30 * 1000;  // fixed: battery percentage is sampled every 30 seconds
     g_showPercentSign = LoadShowPercentSign();
     widget::SetShowPercentSign(g_showPercentSign);
     g_connectionIcons = LoadConnectionIcons();
