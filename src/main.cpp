@@ -2430,8 +2430,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     g_refreshEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    g_wantWidget = LoadWidgetMode();
-    g_myFinder = LoadBoolSetting(L"MyFinderWidget", false);
+    g_wantWidget = true;  // fixed taskbar-widget mode
+    g_myFinder = false;  // fixed: use the Windows taskbar on DISPLAY1
     widget::SetMyFinder(g_myFinder);
     g_hideLastKnown = LoadHideLastKnown();
     g_keepMouseLastKnown = LoadBoolSetting(L"KeepMouseLastKnown", false);
