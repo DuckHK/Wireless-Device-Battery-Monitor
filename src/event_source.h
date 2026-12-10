@@ -11,7 +11,7 @@ struct IRefreshSink {
     // Poll in about `delayMs` (a just-connected device needs a moment before it answers).
     virtual void RequestRefresh(std::uint32_t delayMs) = 0;
     // A device pushed its charge flag. The default preserves older emitters' refresh behaviour.
-    virtual void RequestChargingUpdate(const std::wstring&, bool) { RequestRefresh(0); }
+    virtual void RequestBatteryUpdate(const std::wstring&, int, bool) { RequestRefresh(0); }
 };
 
 struct IEventSource {
