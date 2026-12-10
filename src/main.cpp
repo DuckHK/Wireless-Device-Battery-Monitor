@@ -101,13 +101,13 @@ HANDLE g_refreshEvt, g_stopEvt, g_worker, g_chargeWorker;
 // Push-event emitters (PR #535): a Logitech mouse switched on behind a receiver that stays plugged in
 // produces no Windows event, so without them it would only show up at the next poll.
 std::vector<std::unique_ptr<IEventSource>> g_sources;
-struct ChargingUpdate { std::wstring key; bool charging; };
+struct ChargingUpdate { std::wstring key; int percent; bool charging; };
 struct WindowRefreshSink final : IRefreshSink {
     // Called on a listener thread: hand it to the window, which debounces it like a USB change.
     void RequestRefresh(std::uint32_t delayMs) override { PostMessageW(g_hwnd, WM_DEVICE_EVENT, 0, (LPARAM)delayMs); }
-    // A passive battery event carries only the charging flag: update the icon without polling the level.
-    void RequestChargingUpdate(const std::wstring& key, bool charging) override {
-        auto* update = new ChargingUpdate{ key, charging };
+    // K99 V3 pushes percent + charging state together: apply both without polling the device.
+    void RequestBatteryUpdate(const std::wstring& key, int percent, bool charging) override {
+        auto* update = new ChargingUpdate{ key, percent, charging };
         if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
     }
 } g_refreshSink;
@@ -2117,7 +2117,14 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 auto it = g_entries.find(update->key);
                 if (it != g_entries.end()) {
                     TrayEntry& e = it->second;
-                    const bool changed = e.st.charging != update->charging || e.st.asleep;
+                    const bool validPercent = update->percent >= 0 && update->percent <= 100;
+                    const bool changed = e.st.charging != update->charging || e.st.asleep ||
+                                         (validPercent && e.st.percent != update->percent);
+                    if (validPercent) {
+                        e.st.percent = update->percent;
+                        e.lastPct = update->percent;
+                        e.lastReadingTick = GetTickCount64();
+                    }
                     e.st.charging = update->charging;
                     e.st.asleep = false;
                     e.st.full = update->charging && e.st.percent >= 100;
