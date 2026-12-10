@@ -10,7 +10,7 @@ struct IRefreshSink {
     virtual ~IRefreshSink() = default;
     // Poll in about `delayMs` (a just-connected device needs a moment before it answers).
     virtual void RequestRefresh(std::uint32_t delayMs) = 0;
-    // A device pushed its charge flag. The default preserves older emitters' refresh behaviour.
+    // A device pushed a battery reading. The default preserves older emitters' refresh behaviour.
     virtual void RequestBatteryUpdate(const std::wstring&, int, bool) { RequestRefresh(0); }
 };
 
