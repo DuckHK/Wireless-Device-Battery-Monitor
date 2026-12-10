@@ -24,11 +24,13 @@ struct EventChannel {
     std::vector<USHORT> usages;
     std::vector<std::uint8_t> reportIds;  // first byte of the frame; others never reach Decode
     USHORT vid = 0;
-    USHORT usagePage = 0;
+    USHORT usagePage = 0;  // 0 = any usage page
     USHORT minInputLen = 0;
+    int interfaceNumber = -1;  // -1 = any; otherwise exact USB MI_xx interface
 
     bool Matches(const HidColl& c) const {
-        return c.vid == vid && c.page() == usagePage && c.inLen() >= minInputLen && Has(pids, c.pid) &&
+        return c.vid == vid && (!usagePage || c.page() == usagePage) && c.inLen() >= minInputLen &&
+               (interfaceNumber < 0 || c.iface == interfaceNumber) && Has(pids, c.pid) &&
                Has(usages, c.usage());
     }
     bool Accepts(const std::uint8_t* frame, std::size_t n) const { return n && Has(reportIds, frame[0]); }
@@ -99,7 +101,7 @@ private:
 
 // Vendor decoders, each in <vendor>_events.cpp next to its driver.
 std::unique_ptr<IHidEventDecoder> MakeLogitechEventDecoder();  // HID++ receiver connection events
-std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder(USHORT usagePage, USHORT usage); // K99 V3 passive battery push
+std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder(); // K99 V3 interface-1 passive battery push
 
 // Every registered decoder, for the listener.
 std::vector<std::unique_ptr<IHidEventDecoder>> HidEventDecoders();
