@@ -47,7 +47,7 @@ private:
 
 // What a frame says about one device. A field is set only when the frame carries it: a Logitech
 // receiver says "slot 2 is back" (present), a device that pushes its battery fills percent and
-// charging. Any change is reason to poll; a complete reading could later skip the poll.
+// charging. Complete pushed readings can update the UI directly without polling.
 struct DeviceSignal {
     std::wstring deviceKey; // stable application key when the frame identifies one device
     std::wstring subject;  // which device on the channel (receiver slot, ...); empty = the only one
