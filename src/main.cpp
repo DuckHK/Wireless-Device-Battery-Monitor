@@ -52,6 +52,7 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_RESULTS = WM_APP + 2;
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT WM_DEVICE_EVENT = WM_APP + 4;  // lParam: ms to wait before polling (PR #535)
+constexpr UINT WM_CHARGING_EVENT = WM_APP + 5; // charge flag only; never starts a battery-level poll
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 constexpr UINT_PTR TIMER_ALERT_ICON = 3;
@@ -96,13 +97,19 @@ const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
 
 HINSTANCE g_inst;
 HWND g_hwnd;
-HANDLE g_refreshEvt, g_stopEvt, g_worker;
+HANDLE g_refreshEvt, g_stopEvt, g_worker, g_chargeWorker;
 // Push-event emitters (PR #535): a Logitech mouse switched on behind a receiver that stays plugged in
 // produces no Windows event, so without them it would only show up at the next poll.
 std::vector<std::unique_ptr<IEventSource>> g_sources;
+struct ChargingUpdate { std::wstring key; int percent; bool charging; };
 struct WindowRefreshSink final : IRefreshSink {
     // Called on a listener thread: hand it to the window, which debounces it like a USB change.
     void RequestRefresh(std::uint32_t delayMs) override { PostMessageW(g_hwnd, WM_DEVICE_EVENT, 0, (LPARAM)delayMs); }
+    // K99 V3 pushes percent + charging state together: apply both without polling the device.
+    void RequestBatteryUpdate(const std::wstring& key, int percent, bool charging) override {
+        auto* update = new ChargingUpdate{ key, percent, charging };
+        if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
+    }
 } g_refreshSink;
 UINT g_taskbarCreatedMsg;
 bool g_lightTaskbar;
@@ -138,7 +145,7 @@ bool g_farLeft = false;      // widget at the left end of the taskbar instead of
 bool g_beforeApps = false;   // widget just left of the taskbar apps (menu option, PR #760)
 bool g_keepMouseLastKnown = false;  // with "Hide last known", still show mice (menu option, PR #1422)
 bool g_brandColors = false;  // off by default; known brands get their color (Razer green, Logitech blue, ...)
-std::atomic<DWORD> g_pollIntervalMs{ 60 * 1000 };  // set from the menu, read by the worker thread
+std::atomic<DWORD> g_pollIntervalMs{ 30 * 1000 };  // fixed 30-second battery-level interval
 bool g_trackSince = false, g_trackAwake = false, g_trackEmpty = false;  // "Battery tracking" menu, off by default
 bool g_demo = false;         // --demo (see DemoDevices)
 bool g_trace = false;        // --trace: one line per poll in %TEMP%\wirelessbattery-trace.log (PR #303)
@@ -1526,307 +1533,10 @@ struct MenuContext {
 };
 
 HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
+    (void)ctx;
     HMENU m = CreatePopupMenu();
-    std::vector<std::wstring>& keys = ctx.keys;
-    std::vector<TrayEntry*> all = OrderedEntries(false), shown = OrderedEntries(true);
-    if (all.empty()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"No devices with battery info found"));
-    else AppendMenuW(m, MF_STRING | MF_GRAYED, 0, T(L"Point at a device to show, hide or move it"));
-    for (TrayEntry* e : all) {
-        const std::wstring& k = e->st.key;
-        UINT base = ID_DEVICE_FIRST + (UINT)keys.size() * DEV_STRIDE;
-        auto pos = std::find(shown.begin(), shown.end(), e);
-        bool canLeft = pos != shown.end() && pos != shown.begin();
-        bool canRight = pos != shown.end() && pos + 1 != shown.end();
-        HMENU sub = CreatePopupMenu();
-        if (!e->st.via.empty()) {  // the connection, moved off the device line (PR #3292)
-            const auto connection = TF(L"Connection: {connection}", { { L"connection", T(e->st.via) } });
-            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0, connection.c_str());
-            AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        }
-        AppendMenuW(sub, MF_STRING | (IsHidden(k) ? 0 : MF_CHECKED), base + DEV_TOGGLE,
-                    g_wantWidget ? T(L"Show on the taskbar") : T(L"Show in the tray"));
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sub, MF_STRING | (canLeft ? 0 : MF_GRAYED), base + DEV_LEFT, g_wantWidget ? T(L"Move left") : T(L"Move up"));
-        AppendMenuW(sub, MF_STRING | (canRight ? 0 : MF_GRAYED), base + DEV_RIGHT, g_wantWidget ? T(L"Move right") : T(L"Move down"));
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sub, MF_STRING, base + DEV_RENAME, T(L"Rename device..."));
-        icons.SetLast(sub, 0xE8AC);  // Rename
-        AppendMenuW(sub, MF_STRING | (g_aliases.count(k) ? 0 : MF_GRAYED),
-                    base + DEV_RESET_NAME, T(L"Reset to original name"));
-        HMENU alertMenu = CreatePopupMenu();
-        int selectedThreshold = alerts::OverrideFor(g_alertOverrides, k);
-        const std::wstring useDefault =
-            g_defaultThreshold == alerts::kDisabled
-                ? std::wstring(T(L"Use default (off)"))
-                : TF(L"Use default ({percent}%)", { { L"percent", std::to_wstring(g_defaultThreshold) } });
-        AppendMenuW(alertMenu, MF_STRING | (selectedThreshold == alerts::kUseDefault ? MF_CHECKED : 0),
-                    base + DEV_ALERT_DEFAULT, useDefault.c_str());
-        AppendMenuW(alertMenu, MF_STRING | (selectedThreshold == alerts::kDisabled ? MF_CHECKED : 0),
-                    base + DEV_ALERT_OFF, T(L"Disable notifications"));
-        AppendMenuW(alertMenu, MF_SEPARATOR, 0, nullptr);
-        for (int i = 0; i < alerts::kThresholdCount; ++i) {
-            int level = alerts::kThresholds[i];
-            std::wstring label = std::to_wstring(level) + L"%";
-            AppendMenuW(alertMenu, MF_STRING | (selectedThreshold == level ? MF_CHECKED : 0),
-                        base + DEV_ALERT_FIRST + i, label.c_str());
-        }
-        for (int i = 0, n = GetMenuItemCount(alertMenu); i < n; i++) {  // one choice: a dot, not a tick
-            MENUITEMINFOW mii{ sizeof(mii) };
-            mii.fMask = MIIM_FTYPE;
-            if (GetMenuItemInfoW(alertMenu, i, TRUE, &mii) && !(mii.fType & MFT_SEPARATOR)) {
-                mii.fType |= MFT_RADIOCHECK;
-                SetMenuItemInfoW(alertMenu, i, TRUE, &mii);
-            }
-        }
-        AppendMenuW(sub, MF_POPUP, (UINT_PTR)alertMenu, T(L"Battery alerts"));
-        icons.SetLast(sub, 0xEA8F);  // Ringer
-        AppendMenuW(sub, MF_STRING, base + DEV_HISTORY, T(L"Battery history..."));
-        icons.SetLast(sub, 0xE81C);  // History
-        AppendMenuW(sub, MF_STRING, base + DEV_DASHBOARD, T(L"View in dashboard..."));
-        icons.SetLast(sub, 0xF246);  // ViewDashboard
-        std::wstring line = DisplayName(*e) + L"  ·  " + StatusText(*e);
-        AppendMenuW(m, MF_POPUP | (IsHidden(k) ? 0 : MF_CHECKED), (UINT_PTR)sub, line.c_str());
-        icons.SetLast(m, widget::DeviceGlyph(e->st.kind, e->st.via == L"Bluetooth"));
-        keys.push_back(k);
-    }
-    if (!g_unsupported.empty()) {  // detected, but no driver reads their battery (PR #2463)
-        HMENU un = CreatePopupMenu();
-        for (auto& n : g_unsupported) AppendMenuW(un, MF_STRING | MF_GRAYED, 0, n.c_str());
-        AppendMenuW(un, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(un, MF_STRING, ID_REPORT, T(L"Request support for a device..."));
-        std::wstring title = TF(L"No battery info ({count})", { { L"count", std::to_wstring(g_unsupported.size()) } });
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)un, title.c_str());
-    }
-    if (!all.empty()) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_recordHistory ? MF_CHECKED : 0), ID_RECORD_HISTORY, T(L"Record battery history"));
-    {   // every notification setting in one submenu
-        HMENU warn = CreatePopupMenu();
-        HMENU sub = CreatePopupMenu();
-        AppendMenuW(sub, MF_STRING, ID_LIMIT_OFF, T(L"Off"));
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        UINT checked = ID_LIMIT_OFF;
-        for (UINT i = 0; i < (UINT)alerts::kChargeLimitCount; i++) {
-            AppendMenuW(sub, MF_STRING, ID_LIMIT_FIRST + i, (std::to_wstring(alerts::kChargeLimits[i]) + L"%").c_str());
-            if (g_chargeLimit == alerts::kChargeLimits[i]) checked = ID_LIMIT_FIRST + i;
-        }
-        CheckMenuRadioItem(sub, ID_LIMIT_OFF, ID_LIMIT_FIRST + alerts::kChargeLimitCount - 1, checked, MF_BYCOMMAND);
-        AppendMenuW(warn, MF_POPUP, (UINT_PTR)sub, T(L"Notify when charged to (saves the battery)"));
-        AppendMenuW(warn, MF_STRING | (g_chargedAlert ? MF_CHECKED : 0), ID_CHARGED_ALERT, T(L"Notify when fully charged"));
-        AppendMenuW(warn, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(warn, MF_STRING | (g_tieredAlerts ? MF_CHECKED : 0), ID_TIERED_ALERTS, T(L"Warn again at 10% and 5%"));
-        AppendMenuW(warn, MF_STRING | (g_shortRuntimeAlert ? MF_CHECKED : 0) | (g_recordHistory ? 0 : MF_GRAYED), ID_SHORT_RUNTIME_ALERT,
-                    T(L"Warn when a battery won't last the day"));
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)warn, T(L"Warn when..."));
-        icons.SetLast(m, 0xEA8F);  // Ringer
-    }
-    {
-        HMENU sub = CreatePopupMenu();
-        AppendMenuW(sub, MF_STRING | (g_trackSince ? MF_CHECKED : 0), ID_TRACK_SINCE, T(L"Time since charge"));
-        AppendMenuW(sub, MF_STRING | (g_trackAwake ? MF_CHECKED : 0), ID_TRACK_AWAKE, T(L"Awake time (rough)"));
-        UINT emptyFlags = MF_STRING | (g_trackEmpty ? MF_CHECKED : 0) | (g_recordHistory ? 0 : MF_GRAYED);
-        AppendMenuW(sub, emptyFlags, ID_TRACK_EMPTY, T(L"Estimated time to empty"));  // needs the recorded history
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Battery tracking"));
-    }
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    // Display settings (PR #3292): how and where the devices are shown, in one submenu.
-    HMENU display = CreatePopupMenu();
-    {   // Battery style: three ways of drawing the taskbar strip, or tray icons
-        HMENU sub = CreatePopupMenu();
-        AppendMenuW(sub, MF_STRING, ID_STYLE_ICON, T(L"Icon"));
-        AppendMenuW(sub, MF_STRING, ID_STYLE_COMPACT_PERCENT, T(L"Icon (compact, percentage)"));
-        AppendMenuW(sub, MF_STRING, ID_STYLE_COMPACT_BAR, T(L"Icon (compact, bar)"));
-        AppendMenuW(sub, MF_STRING, ID_STYLE_RING, T(L"Ring"));
-        AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_ICON, T(L"Tray (device icon)"));
-        AppendMenuW(sub, MF_STRING, ID_STYLE_TRAY_PERCENT, T(L"Tray (battery percentage)"));
-        UINT checked = !g_wantWidget                           ? (g_trayDeviceIcons ? ID_STYLE_TRAY_ICON : ID_STYLE_TRAY_PERCENT)
-                     : g_widgetStyle == widget::Style::CompactPercent ? ID_STYLE_COMPACT_PERCENT
-                     : g_widgetStyle == widget::Style::CompactBar ? ID_STYLE_COMPACT_BAR
-                     : g_widgetStyle == widget::Style::Ring    ? ID_STYLE_RING : ID_STYLE_ICON;
-        CheckMenuRadioItem(sub, ID_STYLE_ICON, ID_STYLE_TRAY_PERCENT, checked, MF_BYCOMMAND);
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        // Offered once MyDockFinder is running, or while it is chosen.
-        if (g_myFinder || widget::HasMyFinder())
-            AppendMenuW(sub, MF_STRING | (g_myFinder ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_MODE_MYFINDER,
-                        T(L"Show on MyDockFinder (experimental)"));
-        AppendMenuW(display, MF_POPUP, (UINT_PTR)sub, T(L"Battery style"));
-    }
-    AppendMenuW(display, MF_SEPARATOR, 0, nullptr);
-    UINT bgFlags = MF_STRING | (g_widgetBackground ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
-    AppendMenuW(display, bgFlags, ID_WIDGET_BACKGROUND, T(L"Background behind taskbar text (for transparent taskbars)"));
-    AppendMenuW(display, MF_STRING | (g_showPercentSign ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_PERCENT_SIGN,
-                T(L"Show percent sign (%)"));
-    AppendMenuW(display, MF_STRING | (g_animateCharging ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_ANIMATE_CHARGING,
-                T(L"Animate charging devices"));
-    AppendMenuW(display, MF_STRING | (g_connectionIcons ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_CONNECTION_ICONS,
-                T(L"Mark devices on a 2.4 GHz receiver"));
-    AppendMenuW(display, MF_STRING | (g_hoverChart ? MF_CHECKED : 0) | (g_wantWidget && g_recordHistory ? 0 : MF_GRAYED),
-                ID_HOVER_CHART, T(L"Show the last 24 hours in the card"));
-    AppendMenuW(display, MF_STRING | (g_runtimeWidget ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED), ID_RUNTIME_WIDGET,
-                T(L"Show estimated time instead of % (when available)"));
-    // Everything about where the strip sits, in one submenu: along the taskbar, its spot on a left / right
-    // taskbar, and which monitors' taskbars show it.
-    {
-        HMENU sub = CreatePopupMenu();
-        UINT f = MF_STRING | (g_wantWidget ? 0 : MF_GRAYED);
-        const UINT count = ARRAYSIZE(POSITION_OFFSETS);
-        const int current = LoadTaskbarOffset();
-        UINT checked = ID_POSITION_FIRST + count;
-        for (UINT i = 0; i < count; i++) {
-            int px = POSITION_OFFSETS[i];
-            std::wstring label = px ? TF(L"{px} px from the notification area", { { L"px", std::to_wstring(px) } })
-                                    : T(L"Next to the notification area");
-            AppendMenuW(sub, f, ID_POSITION_FIRST + i, label.c_str());
-            if (px == current) checked = ID_POSITION_FIRST + i;
-        }
-        // Any other value (typed in, or set by hand in the registry) shows as the custom entry.
-        std::wstring custom = checked == ID_POSITION_FIRST + count
-                                  ? TF(L"Custom ({px} px)...", { { L"px", std::to_wstring(current) } })
-                                  : std::wstring(T(L"Custom..."));
-        AppendMenuW(sub, f, ID_POSITION_FIRST + count, custom.c_str());
-        CheckMenuRadioItem(sub, ID_POSITION_FIRST, ID_POSITION_FIRST + count, checked, MF_BYCOMMAND);
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sub, f | (g_farLeft ? MF_CHECKED : 0), ID_FAR_LEFT, T(L"At the left end of the taskbar"));
-        AppendMenuW(sub, f | (g_beforeApps ? MF_CHECKED : 0), ID_BEFORE_APPS, T(L"Just before the taskbar apps"));
-        AppendMenuW(sub, f | (g_makeRoom ? MF_CHECKED : 0), ID_MAKE_ROOM, T(L"Make room for other taskbar widgets"));
-        // Left / right taskbar: choose where the column sits.
-        bool vertical = widget::Vertical();
-        auto& monitors = ctx.monitors;
-        monitors = widget::OtherMonitors();
-        if (monitors.size() > 31) monitors.resize(31);
-        if (vertical || !monitors.empty()) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        if (vertical) {
-            HMENU place = CreatePopupMenu();
-            AppendMenuW(place, MF_STRING, ID_PLACE_AUTO, T(L"Automatic (keeps clear of app icons)"));
-            AppendMenuW(place, MF_STRING, ID_PLACE_TOP, T(L"Top of the taskbar"));
-            AppendMenuW(place, MF_STRING, ID_PLACE_TRAY, T(L"Above the notification area"));
-            AppendMenuW(place, MF_STRING, ID_PLACE_BOTTOM,
-                        T(L"Bottom of the taskbar (moves the taskbar icons up, Windows 11)"));
-            CheckMenuRadioItem(place, ID_PLACE_AUTO, ID_PLACE_BOTTOM,
-                               g_verticalPlace == widget::VerticalPlace::Top ? ID_PLACE_TOP
-                               : g_verticalPlace == widget::VerticalPlace::AboveTray ? ID_PLACE_TRAY
-                               : g_verticalPlace == widget::VerticalPlace::Bottom ? ID_PLACE_BOTTOM : ID_PLACE_AUTO,
-                               MF_BYCOMMAND);
-            AppendMenuW(sub, MF_POPUP, (UINT_PTR)place, T(L"Position on a vertical taskbar"));
-        }
-        // With more than one monitor: choose which taskbars show the widget (all, main only, or one monitor).
-        if (!monitors.empty()) {
-            HMENU on = CreatePopupMenu();
-            AppendMenuW(on, f, ID_MONITOR_ALL, T(L"All monitors"));
-            AppendMenuW(on, f, ID_MONITOR_MAIN, T(L"Main monitor only"));
-            UINT chosenId = g_widgetMonitor == L"main" ? ID_MONITOR_MAIN : ID_MONITOR_ALL;
-            bool found = g_widgetMonitor == L"all" || g_widgetMonitor == L"main";
-            std::vector<std::wstring> ids;
-            for (const auto& mo : monitors) ids.push_back(mo.id);
-            int chosen = found ? -1 : widget::FindMonitor(ids, g_widgetMonitor);
-            for (UINT i = 0; i < monitors.size(); i++) {
-                AppendMenuW(on, f, ID_MONITOR_FIRST + i, TF(L"{monitor} only", { { L"monitor", monitors[i].label } }).c_str());
-                if ((int)i == chosen) { chosenId = ID_MONITOR_FIRST + i; found = true; }
-            }
-            if (!found) {  // the chosen monitor is unplugged: the main taskbar shows the widget meanwhile
-                AppendMenuW(on, MF_STRING | MF_GRAYED, ID_MONITOR_FIRST + 31, T(L"Chosen monitor (not connected, shown on main)"));
-                chosenId = ID_MONITOR_FIRST + 31;
-            }
-            CheckMenuRadioItem(on, ID_MONITOR_ALL, ID_MONITOR_FIRST + 31, chosenId, MF_BYCOMMAND);
-            AppendMenuW(sub, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)on, T(L"Show the widget on"));
-            icons.SetLast(sub, 0xE7F4);  // TVMonitor
-        }
-        AppendMenuW(display, MF_POPUP | (g_wantWidget ? 0 : MF_GRAYED), (UINT_PTR)sub, T(L"Position on the taskbar"));
-    }
-    AppendMenuW(display, MF_STRING | (g_brandColors ? MF_CHECKED : 0), ID_BRAND_COLORS, T(L"Brand colors (Razer green, Logitech blue, ...)"));
-    AppendMenuW(display, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(display, MF_STRING | (g_hideLastKnown ? MF_CHECKED : 0), ID_HIDE_LAST_KNOWN, T(L"Hide last known / asleep devices"));
-    AppendMenuW(display, MF_STRING | (g_keepMouseLastKnown ? MF_CHECKED : 0) | (g_hideLastKnown ? 0 : MF_GRAYED),
-                ID_KEEP_MOUSE_LAST_KNOWN, T(L"Keep last known battery for mice"));
-    UINT emptyFlags = MF_STRING | (g_trayWhenEmpty ? MF_CHECKED : 0) | (g_wantWidget ? 0 : MF_GRAYED);
-    AppendMenuW(display, emptyFlags, ID_TRAY_WHEN_EMPTY, T(L"Move to tray when no devices"));
-    AppendMenuW(display, MF_STRING | (g_showDisconnectedDevices ? MF_CHECKED : 0), ID_SHOW_DISCONNECTED, T(L"Show disconnected devices"));
-    AppendMenuW(display, MF_STRING | (g_dimSleeping ? MF_CHECKED : 0), ID_DIM_SLEEPING, T(L"Dim sleeping devices"));
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)display, T(L"Display settings"));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    // Language: automatic, every built-in or user-added language (in its own name), and a way to add one.
-    i18n::Init();  // picks up language files added since the last time
-    auto& languages = ctx.languages;
-    languages = i18n::Available();
-    if (languages.size() > 64) languages.resize(64);
-    HBITMAP russianFlag = ctx.russianFlag = LoadBitmapW(g_inst, L"FLAG_RU");
-    {
-        HMENU sub = CreatePopupMenu();
-        AppendMenuW(sub, MF_STRING, ID_LANG_AUTO, T(L"Automatic (Windows language)"));
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        UINT checked = ID_LANG_AUTO;
-        for (UINT i = 0; i < languages.size(); i++) {
-            AppendMenuW(sub, MF_STRING, ID_LANG_FIRST + i, languages[i].name.c_str());
-            if (russianFlag && _wcsicmp(languages[i].code.c_str(), L"ru") == 0) {
-                MENUITEMINFOW item{ sizeof(item) };
-                item.fMask = MIIM_BITMAP;
-                item.hbmpItem = russianFlag;
-                SetMenuItemInfoW(sub, ID_LANG_FIRST + i, FALSE, &item);
-            }
-            if (!i18n::Choice().empty() && _wcsicmp(languages[i].code.c_str(), i18n::Choice().c_str()) == 0) checked = ID_LANG_FIRST + i;
-        }
-        CheckMenuRadioItem(sub, ID_LANG_AUTO, ID_LANG_FIRST + 63, checked, MF_BYCOMMAND);
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sub, MF_STRING, ID_LANG_ADD, T(L"Add your own language..."));
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Language"));
-        icons.SetLast(m, 0xE774);  // Globe
-    }
-    {
-        HMENU sub = CreatePopupMenu();
-        const UINT count = ARRAYSIZE(POLL_SECONDS);
-        UINT checked = 0;
-        for (UINT i = 0; i < count; i++) {
-            DWORD s = POLL_SECONDS[i];
-            std::wstring label = s < 60 ? TF(L"{seconds} s", { { L"seconds", std::to_wstring(s) } })
-                                        : TF(L"{minutes} min", { { L"minutes", std::to_wstring(s / 60) } });
-            AppendMenuW(sub, MF_STRING, ID_POLL_FIRST + i, label.c_str());
-            if (s * 1000 == g_pollIntervalMs) checked = ID_POLL_FIRST + i;
-        }
-        if (checked) CheckMenuRadioItem(sub, ID_POLL_FIRST, ID_POLL_FIRST + count - 1, checked, MF_BYCOMMAND);
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Check battery every"));
-        icons.SetLast(m, 0xE916);  // Stopwatch
-    }
-    // Settings for all devices.
-    {
-        HMENU sub = CreatePopupMenu();
-        AppendMenuW(sub, MF_STRING, ID_DEFAULT_ALERT_OFF, T(L"Off"));
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        UINT checked = ID_DEFAULT_ALERT_OFF;
-        for (UINT i = 0; i < (UINT)alerts::kThresholdCount; i++) {
-            AppendMenuW(sub, MF_STRING, ID_DEFAULT_ALERT_FIRST + i, (std::to_wstring(alerts::kThresholds[i]) + L"%").c_str());
-            if (g_defaultThreshold == alerts::kThresholds[i]) checked = ID_DEFAULT_ALERT_FIRST + i;
-        }
-        CheckMenuRadioItem(sub, ID_DEFAULT_ALERT_OFF, ID_DEFAULT_ALERT_FIRST + alerts::kThresholdCount - 1, checked,
-                           MF_BYCOMMAND);
-        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(sub, MF_STRING | (g_alertOverrides.empty() ? MF_GRAYED : 0), ID_RESET_ALERT_OVERRIDES,
-                    T(L"Use this level for all devices"));
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, T(L"Default battery alert"));
-        icons.SetLast(m, 0xEA8F);  // Ringer
-    }
-    AppendMenuW(m, MF_STRING | (battery_history::GetStore().samples.empty() ? MF_GRAYED : 0), ID_CLEAR_ALL_HISTORY,
-                T(L"Clear all battery history"));
-    icons.SetLast(m, 0xE74D);  // Delete
-    AppendMenuW(m, MF_STRING, ID_DASHBOARD, T(L"Device dashboard..."));
-    AppendMenuW(m, MF_STRING, ID_REFRESH, T(L"Refresh now"));
-    AppendMenuW(m, MF_STRING | (AutostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, T(L"Start with Windows"));
-    AppendMenuW(m, MF_STRING, ID_REPORT, T(L"Request support for a device..."));
-    AppendMenuW(m, MF_STRING, ID_SUPPORT, T(L"Support the project..."));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    const auto versionLabel = TF(L"Current version: {version}", { { L"version", appversion::wide } });
-    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, versionLabel.c_str());
-    AppendMenuW(m, MF_STRING | (updates::Busy() ? MF_GRAYED : 0), ID_UPDATE, updates::MenuLabel().c_str());
-    UINT updateFlags = MF_STRING | (updates::AutomaticEnabled() ? MF_CHECKED : 0) |
-                       (updates::Supported() ? 0 : MF_GRAYED);
-    AppendMenuW(m, updateFlags, ID_AUTO_UPDATE, T(L"Automatically check for updates"));
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, T(L"Exit"));
-    icons.Set(m, ID_DASHBOARD, false, 0xF246);       // ViewDashboard
-    icons.Set(m, ID_REFRESH, false, 0xE72C);         // Refresh
-    icons.Set(m, ID_REPORT, false, 0xE897);          // Help
-    icons.Set(m, ID_SUPPORT, false, 0xEB51);         // Heart
-    icons.Set(m, ID_UPDATE, false, 0xE777);          // UpdateRestore
-    icons.Set(m, ID_EXIT, false, 0xE711);            // Cancel
+    icons.Set(m, ID_EXIT, false, 0xE711);
     return m;
 }
 
@@ -2293,6 +2003,18 @@ DWORD WINAPI Worker(LPVOID) {
     }
 }
 
+DWORD WINAPI ChargeWatcher(LPVOID) {
+    // This worker asks only for the Basilisk V4 Pro charge flag. It never reads the battery percentage.
+    for (;;) {
+        if (WaitForSingleObject(g_stopEvt, 1000) == WAIT_OBJECT_0) break;
+        for (const auto& [key, charging] : PollRazerChargingStates()) {
+            auto* update = new ChargingUpdate{ key, -1, charging };
+            if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
+        }
+    }
+    return 0;
+}
+
 void RefreshSoon(UINT ms) { SetTimer(g_hwnd, TIMER_DEBOUNCE, ms, nullptr); }
 void RefreshAfterWake(UINT ms) { SetTimer(g_hwnd, TIMER_RESUME, ms, nullptr); }
 
@@ -2389,6 +2111,33 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return TRUE;
+        case WM_CHARGING_EVENT: {
+            std::unique_ptr<ChargingUpdate> update(reinterpret_cast<ChargingUpdate*>(lp));
+            if (update) {
+                auto it = g_entries.find(update->key);
+                if (it != g_entries.end()) {
+                    TrayEntry& e = it->second;
+                    const bool validPercent = update->percent >= 0 && update->percent <= 100;
+                    const bool changed = !e.st.connected || e.st.charging != update->charging || e.st.asleep ||
+                                         (validPercent && e.st.percent != update->percent);
+                    if (validPercent) {
+                        e.st.percent = update->percent;
+                        e.lastPct = update->percent;
+                        e.lastReadingTick = GetTickCount64();
+                    }
+                    e.st.connected = true;  // the asynchronous report proves the keyboard is present
+                    e.st.charging = update->charging;
+                    e.st.asleep = false;
+                    e.lastSeen = GetTickCount64();
+                    e.st.full = update->charging && e.st.percent >= 100;
+                    if (changed) {
+                        ApplyEntry(e);
+                        UpdateWidget();
+                    }
+                }
+            }
+            return 0;
+        }
         case WM_DEVICE_EVENT:
             RefreshSoon((UINT)lp);
             return 0;
@@ -2425,6 +2174,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& src : g_sources) src->Stop();
             SetEvent(g_stopEvt);
             if (g_worker) WaitForSingleObject(g_worker, 5000);
+            if (g_chargeWorker) WaitForSingleObject(g_chargeWorker, 5000);
             ShutdownDevices();
             for (auto& [k, e] : g_entries) {
                 if (e.added) TrayDelete(e.uid);
@@ -2692,8 +2442,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     g_refreshEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_stopEvt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    g_wantWidget = LoadWidgetMode();
-    g_myFinder = LoadBoolSetting(L"MyFinderWidget", false);
+    g_wantWidget = true;  // fixed taskbar-widget mode
+    g_myFinder = false;  // fixed: use the Windows taskbar on DISPLAY1
     widget::SetMyFinder(g_myFinder);
     g_hideLastKnown = LoadHideLastKnown();
     g_keepMouseLastKnown = LoadBoolSetting(L"KeepMouseLastKnown", false);
@@ -2722,7 +2472,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_makeRoom = LoadMakeRoom();
     widget::SetMakeRoom(g_makeRoom);
     g_farLeft = LoadFarLeft();
-    g_pollIntervalMs = LoadPollSeconds() * 1000;
+    g_pollIntervalMs = 30 * 1000;  // fixed: battery percentage is sampled every 30 seconds
     g_showPercentSign = LoadShowPercentSign();
     widget::SetShowPercentSign(g_showPercentSign);
     g_connectionIcons = LoadConnectionIcons();
@@ -2748,6 +2498,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_hwnd, TIMER_WIDGET, 1000, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (!g_demo) {
+        g_chargeWorker = CreateThread(nullptr, 0, ChargeWatcher, nullptr, 0, nullptr);
         g_sources.push_back(std::make_unique<HidEventListener>(HidEventDecoders()));
         for (auto& src : g_sources) src->Start(g_refreshSink);
     }
@@ -2760,11 +2511,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     }
     // drain results posted after shutdown started
     while (PeekMessageW(&m, nullptr, WM_RESULTS, WM_RESULTS, PM_REMOVE)) delete reinterpret_cast<std::vector<DeviceStatus>*>(m.lParam);
+    while (PeekMessageW(&m, nullptr, WM_CHARGING_EVENT, WM_CHARGING_EVENT, PM_REMOVE))
+        delete reinterpret_cast<ChargingUpdate*>(m.lParam);
     if (notify) UnregisterDeviceNotification(notify);
     if (radioNotify) UnregisterDeviceNotification(radioNotify);
     ClearBluetoothRadioWatches();
     if (displayNotify) UnregisterPowerSettingNotification(displayNotify);
     if (g_worker) CloseHandle(g_worker);
+    if (g_chargeWorker) CloseHandle(g_chargeWorker);
     ReleaseMutex(mutex);
     return 0;
 }

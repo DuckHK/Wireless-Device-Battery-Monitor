@@ -17,7 +17,7 @@
 // "...2.4G Dongle"), the func-config checksum matches byte for byte, and the battery byte follows
 // the keyboard. The battery pushes (FA FB 07 <percent> <charge>) that M HUB also listens for were
 // never observed on this receiver, so the value is polled instead.
-// Like the ATK keyboard, the receiver is asked at most every 10 minutes rather than every poll:
+// The receiver is queried at the app's fixed 30-second battery interval:
 // the keyboard decides on its own when to sleep, and the app should not keep it awake.
 #include "drivers.h"
 
@@ -29,7 +29,7 @@ constexpr BYTE kFlag = 0x55;          // request flag; replies use 0xAA
 constexpr BYTE kCmdFuncConfig = 0x05;
 constexpr size_t kPayload = 8;        // payload starts at byte 8 of the reply
 constexpr size_t kBattery = 32;       // battery byte inside the func-config payload
-constexpr ULONGLONG kAskIntervalMs = 10 * 60 * 1000;
+constexpr ULONGLONG kAskIntervalMs = 30 * 1000;  // fixed 30-second battery refresh
 
 std::wstring DisplayName(const HidColl& c) {
     std::wstring name = HidProduct(c);

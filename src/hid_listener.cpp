@@ -136,5 +136,10 @@ void HidEventListener::OnReport(const Reader& r, DWORD n) {
         std::wstring what = s ? L"  -> " + s->what + (change ? L"" : L" (repeat, ignored)") : L"";
         log_(Hex4(r.coll.pid) + L"  " + HexReport(frame, n) + what);
     }
-    if (change) sink_->RequestRefresh(r.decoder->SettleMs());
+    if (change) {
+        if (s->charging.has_value() && s->percent.has_value() && !s->deviceKey.empty())
+            sink_->RequestBatteryUpdate(s->deviceKey, *s->percent, *s->charging);
+        else
+            sink_->RequestRefresh(r.decoder->SettleMs());
+    }
 }

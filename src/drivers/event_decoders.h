@@ -24,11 +24,13 @@ struct EventChannel {
     std::vector<USHORT> usages;
     std::vector<std::uint8_t> reportIds;  // first byte of the frame; others never reach Decode
     USHORT vid = 0;
-    USHORT usagePage = 0;
+    USHORT usagePage = 0;  // 0 = any usage page
     USHORT minInputLen = 0;
+    int interfaceNumber = -1;  // -1 = any; otherwise exact USB MI_xx interface
 
     bool Matches(const HidColl& c) const {
-        return c.vid == vid && c.page() == usagePage && c.inLen() >= minInputLen && Has(pids, c.pid) &&
+        return c.vid == vid && (!usagePage || c.page() == usagePage) && c.inLen() >= minInputLen &&
+               (interfaceNumber < 0 || c.iface == interfaceNumber) && Has(pids, c.pid) &&
                Has(usages, c.usage());
     }
     bool Accepts(const std::uint8_t* frame, std::size_t n) const { return n && Has(reportIds, frame[0]); }
@@ -45,8 +47,9 @@ private:
 
 // What a frame says about one device. A field is set only when the frame carries it: a Logitech
 // receiver says "slot 2 is back" (present), a device that pushes its battery fills percent and
-// charging. Any change is reason to poll; a complete reading could later skip the poll.
+// charging. Complete pushed readings can update the UI directly without polling.
 struct DeviceSignal {
+    std::wstring deviceKey; // stable application key when the frame identifies one device
     std::wstring subject;  // which device on the channel (receiver slot, ...); empty = the only one
     std::optional<bool> present;
     std::optional<int> percent;
@@ -98,6 +101,7 @@ private:
 
 // Vendor decoders, each in <vendor>_events.cpp next to its driver.
 std::unique_ptr<IHidEventDecoder> MakeLogitechEventDecoder();  // HID++ receiver connection events
+std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder(); // K99 V3 interface-1 passive battery push
 
 // Every registered decoder, for the listener.
 std::vector<std::unique_ptr<IHidEventDecoder>> HidEventDecoders();
