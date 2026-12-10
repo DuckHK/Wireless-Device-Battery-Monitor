@@ -137,8 +137,8 @@ void HidEventListener::OnReport(const Reader& r, DWORD n) {
         log_(Hex4(r.coll.pid) + L"  " + HexReport(frame, n) + what);
     }
     if (change) {
-        if (s->charging.has_value() && !s->deviceKey.empty())
-            sink_->RequestChargingUpdate(s->deviceKey, *s->charging);
+        if (s->charging.has_value() && s->percent.has_value() && !s->deviceKey.empty())
+            sink_->RequestBatteryUpdate(s->deviceKey, *s->percent, *s->charging);
         else
             sink_->RequestRefresh(r.decoder->SettleMs());
     }
