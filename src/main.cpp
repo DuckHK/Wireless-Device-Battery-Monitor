@@ -2118,15 +2118,17 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 if (it != g_entries.end()) {
                     TrayEntry& e = it->second;
                     const bool validPercent = update->percent >= 0 && update->percent <= 100;
-                    const bool changed = e.st.charging != update->charging || e.st.asleep ||
+                    const bool changed = !e.st.connected || e.st.charging != update->charging || e.st.asleep ||
                                          (validPercent && e.st.percent != update->percent);
                     if (validPercent) {
                         e.st.percent = update->percent;
                         e.lastPct = update->percent;
                         e.lastReadingTick = GetTickCount64();
                     }
+                    e.st.connected = true;  // the asynchronous report proves the keyboard is present
                     e.st.charging = update->charging;
                     e.st.asleep = false;
+                    e.lastSeen = GetTickCount64();
                     e.st.full = update->charging && e.st.percent >= 100;
                     if (changed) {
                         ApplyEntry(e);
