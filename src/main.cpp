@@ -2115,13 +2115,16 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::unique_ptr<ChargingUpdate> update(reinterpret_cast<ChargingUpdate*>(lp));
             if (update) {
                 auto it = g_entries.find(update->key);
-                if (it != g_entries.end() && it->second.st.charging != update->charging) {
+                if (it != g_entries.end()) {
                     TrayEntry& e = it->second;
+                    const bool changed = e.st.charging != update->charging || e.st.asleep;
                     e.st.charging = update->charging;
                     e.st.asleep = false;
                     e.st.full = update->charging && e.st.percent >= 100;
-                    ApplyEntry(e);
-                    UpdateWidget();
+                    if (changed) {
+                        ApplyEntry(e);
+                        UpdateWidget();
+                    }
                 }
             }
             return 0;
