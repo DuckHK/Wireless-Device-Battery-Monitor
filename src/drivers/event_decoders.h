@@ -47,6 +47,7 @@ private:
 // receiver says "slot 2 is back" (present), a device that pushes its battery fills percent and
 // charging. Any change is reason to poll; a complete reading could later skip the poll.
 struct DeviceSignal {
+    std::wstring deviceKey; // stable application key when the frame identifies one device
     std::wstring subject;  // which device on the channel (receiver slot, ...); empty = the only one
     std::optional<bool> present;
     std::optional<int> percent;
@@ -98,6 +99,7 @@ private:
 
 // Vendor decoders, each in <vendor>_events.cpp next to its driver.
 std::unique_ptr<IHidEventDecoder> MakeLogitechEventDecoder();  // HID++ receiver connection events
+std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder(USHORT usagePage, USHORT usage); // K99 V3 passive battery push
 
 // Every registered decoder, for the listener.
 std::vector<std::unique_ptr<IHidEventDecoder>> HidEventDecoders();
