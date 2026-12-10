@@ -2008,7 +2008,7 @@ DWORD WINAPI ChargeWatcher(LPVOID) {
     for (;;) {
         if (WaitForSingleObject(g_stopEvt, 1000) == WAIT_OBJECT_0) break;
         for (const auto& [key, charging] : PollRazerChargingStates()) {
-            auto* update = new ChargingUpdate{ key, charging };
+            auto* update = new ChargingUpdate{ key, -1, charging };
             if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
         }
     }
