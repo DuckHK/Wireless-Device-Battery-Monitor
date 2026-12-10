@@ -52,6 +52,7 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT WM_RESULTS = WM_APP + 2;
 constexpr UINT WM_WIDGET_CLICK = WM_APP + 3;
 constexpr UINT WM_DEVICE_EVENT = WM_APP + 4;  // lParam: ms to wait before polling (PR #535)
+constexpr UINT WM_CHARGING_EVENT = WM_APP + 5; // charge flag only; never starts a battery-level poll
 constexpr UINT_PTR TIMER_DEBOUNCE = 1;
 constexpr UINT_PTR TIMER_WIDGET = 2;
 constexpr UINT_PTR TIMER_ALERT_ICON = 3;
@@ -96,13 +97,19 @@ const wchar_t* kSettingsKey = L"Software\\WirelessBattery";
 
 HINSTANCE g_inst;
 HWND g_hwnd;
-HANDLE g_refreshEvt, g_stopEvt, g_worker;
+HANDLE g_refreshEvt, g_stopEvt, g_worker, g_chargeWorker;
 // Push-event emitters (PR #535): a Logitech mouse switched on behind a receiver that stays plugged in
 // produces no Windows event, so without them it would only show up at the next poll.
 std::vector<std::unique_ptr<IEventSource>> g_sources;
+struct ChargingUpdate { std::wstring key; bool charging; };
 struct WindowRefreshSink final : IRefreshSink {
     // Called on a listener thread: hand it to the window, which debounces it like a USB change.
     void RequestRefresh(std::uint32_t delayMs) override { PostMessageW(g_hwnd, WM_DEVICE_EVENT, 0, (LPARAM)delayMs); }
+    // A passive battery event carries only the charging flag: update the icon without polling the level.
+    void RequestChargingUpdate(const std::wstring& key, bool charging) override {
+        auto* update = new ChargingUpdate{ key, charging };
+        if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
+    }
 } g_refreshSink;
 UINT g_taskbarCreatedMsg;
 bool g_lightTaskbar;
