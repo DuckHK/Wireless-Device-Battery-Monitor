@@ -2003,6 +2003,18 @@ DWORD WINAPI Worker(LPVOID) {
     }
 }
 
+DWORD WINAPI ChargeWatcher(LPVOID) {
+    // This worker asks only for the Basilisk V4 Pro charge flag. It never reads the battery percentage.
+    for (;;) {
+        if (WaitForSingleObject(g_stopEvt, 1000) == WAIT_OBJECT_0) break;
+        for (const auto& [key, charging] : PollRazerChargingStates()) {
+            auto* update = new ChargingUpdate{ key, charging };
+            if (!PostMessageW(g_hwnd, WM_CHARGING_EVENT, 0, (LPARAM)update)) delete update;
+        }
+    }
+    return 0;
+}
+
 void RefreshSoon(UINT ms) { SetTimer(g_hwnd, TIMER_DEBOUNCE, ms, nullptr); }
 void RefreshAfterWake(UINT ms) { SetTimer(g_hwnd, TIMER_RESUME, ms, nullptr); }
 
@@ -2099,6 +2111,21 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
             return TRUE;
+        case WM_CHARGING_EVENT: {
+            std::unique_ptr<ChargingUpdate> update(reinterpret_cast<ChargingUpdate*>(lp));
+            if (update) {
+                auto it = g_entries.find(update->key);
+                if (it != g_entries.end() && it->second.st.charging != update->charging) {
+                    TrayEntry& e = it->second;
+                    e.st.charging = update->charging;
+                    e.st.asleep = false;
+                    e.st.full = update->charging && e.st.percent >= 100;
+                    ApplyEntry(e);
+                    UpdateWidget();
+                }
+            }
+            return 0;
+        }
         case WM_DEVICE_EVENT:
             RefreshSoon((UINT)lp);
             return 0;
@@ -2135,6 +2162,7 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             for (auto& src : g_sources) src->Stop();
             SetEvent(g_stopEvt);
             if (g_worker) WaitForSingleObject(g_worker, 5000);
+            if (g_chargeWorker) WaitForSingleObject(g_chargeWorker, 5000);
             ShutdownDevices();
             for (auto& [k, e] : g_entries) {
                 if (e.added) TrayDelete(e.uid);
@@ -2458,6 +2486,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_hwnd, TIMER_WIDGET, 1000, nullptr);
     g_worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (!g_demo) {
+        g_chargeWorker = CreateThread(nullptr, 0, ChargeWatcher, nullptr, 0, nullptr);
         g_sources.push_back(std::make_unique<HidEventListener>(HidEventDecoders()));
         for (auto& src : g_sources) src->Start(g_refreshSink);
     }
@@ -2470,11 +2499,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     }
     // drain results posted after shutdown started
     while (PeekMessageW(&m, nullptr, WM_RESULTS, WM_RESULTS, PM_REMOVE)) delete reinterpret_cast<std::vector<DeviceStatus>*>(m.lParam);
+    while (PeekMessageW(&m, nullptr, WM_CHARGING_EVENT, WM_CHARGING_EVENT, PM_REMOVE))
+        delete reinterpret_cast<ChargingUpdate*>(m.lParam);
     if (notify) UnregisterDeviceNotification(notify);
     if (radioNotify) UnregisterDeviceNotification(radioNotify);
     ClearBluetoothRadioWatches();
     if (displayNotify) UnregisterPowerSettingNotification(displayNotify);
     if (g_worker) CloseHandle(g_worker);
+    if (g_chargeWorker) CloseHandle(g_chargeWorker);
     ReleaseMutex(mutex);
     return 0;
 }
