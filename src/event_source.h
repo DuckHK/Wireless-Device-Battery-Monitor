@@ -3,12 +3,15 @@
 // New push channels (HID++ 2.0 battery events, Bluetooth GATT notifications, ...) are added as
 // new IEventSource classes; the worker does not change.
 #include <cstdint>
+#include <string>
 
 // Where an emitter sends its requests. The app debounces them into one poll.
 struct IRefreshSink {
     virtual ~IRefreshSink() = default;
     // Poll in about `delayMs` (a just-connected device needs a moment before it answers).
     virtual void RequestRefresh(std::uint32_t delayMs) = 0;
+    // A device pushed its charge flag. The default preserves older emitters' refresh behaviour.
+    virtual void RequestChargingUpdate(const std::wstring&, bool) { RequestRefresh(0); }
 };
 
 struct IEventSource {
