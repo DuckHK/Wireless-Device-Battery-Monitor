@@ -8,12 +8,13 @@
 
 using Bytes = std::vector<std::uint8_t>;
 
-HidColl Coll(USHORT vid, USHORT page, USHORT usage, USHORT inLen) {
+HidColl Coll(USHORT vid, USHORT page, USHORT usage, USHORT inLen, int iface = -1) {
     HidColl c;
     c.vid = vid;
     c.caps.UsagePage = page;
     c.caps.Usage = usage;
     c.caps.InputReportByteLength = inLen;
+    c.iface = iface;
     return c;
 }
 
@@ -70,7 +71,7 @@ int main() {
 
     // The registered Logitech decoder: only the HID++ receiver collections and reports.
     auto decoders = HidEventDecoders();
-    assert(decoders.size() == 3);
+    assert(decoders.size() == 2);
     const IHidEventDecoder& d = *decoders[0];
     const EventChannel& ch = d.Channel();
     assert(ch.Matches(Coll(0x046D, 0xFF00, 0x0001, 7)));
@@ -84,23 +85,38 @@ int main() {
     assert(!s->percent && !s->charging);  // a connection hint, not a reading
     assert(!d.Decode(battery.data(), battery.size()));
 
-    // MCHOSE 3837:3033 passive battery push: report-id-prefixed and payload-only captures.
+    // MCHOSE K99 V3 interface-1 passive battery event, matching keyboard_listen.py.
     {
         const IHidEventDecoder& mchose = *decoders[1];
         const EventChannel& mchoseChannel = mchose.Channel();
-        assert(mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65)));
-        assert(!mchoseChannel.Matches(Coll(0x3837, 0xFF31, 0x0074, 65)));
-        Bytes charging = { 0x00, 0xFA, 0xFB, 0x07, 88, 1 };
+        assert(mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 1)));
+        assert(mchoseChannel.Matches(Coll(0x3837, 0xFF31, 0x0074, 64, 1))); // the tested script does not filter usage
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 0)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, -1)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 2)));
+        assert(!mchoseChannel.Matches(Coll(0x046D, 0x0001, 0x0000, 65, 1)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 4, 1)));
+
+        // The uploaded hidapi script receives payload-only bytes from read(64).
+        Bytes charging = { 0xFA, 0xFB, 0x07, 88, 1 };
         auto signal = mchose.Decode(charging.data(), charging.size());
         assert(signal && signal->deviceKey == L"mchose:3837:3033");
         assert(signal->percent == 88 && signal->charging == true);
         Bytes unplugged = { 0xFA, 0xFB, 0x07, 87, 0 };
         signal = mchose.Decode(unplugged.data(), unplugged.size());
         assert(signal && signal->percent == 87 && signal->charging == false);
+
+        // Windows ReadFile can retain the leading report-id zero; accept that form too.
+        Bytes windowsReport = { 0x00, 0xFA, 0xFB, 0x07, 88, 1 };
+        signal = mchose.Decode(windowsReport.data(), windowsReport.size());
+        assert(signal && signal->percent == 88 && signal->charging == true);
         assert(!mchose.Decode(on.data(), on.size()));
-        const IHidEventDecoder& fallback = *decoders[2];
-        assert(fallback.Channel().Matches(Coll(0x3837, 0xFF31, 0x0074, 65)));
-        assert(!fallback.Channel().Matches(Coll(0x3837, 0x0001, 0x0000, 65)));
+
+        // Duplicate reports are ignored; either battery or charging changes are delivered.
+        SignalEdges edges;
+        assert(edges.IsChange(L"mchose-if1", *mchose.Decode(charging.data(), charging.size())));
+        assert(!edges.IsChange(L"mchose-if1", *mchose.Decode(charging.data(), charging.size())));
+        assert(edges.IsChange(L"mchose-if1", *mchose.Decode(unplugged.data(), unplugged.size())));
     }
 
     // Edges, from the capture on a PRO X 2 DEX (receiver C54D) with openlogi running: openlogi
@@ -122,7 +138,7 @@ int main() {
         assert(change(reannounce, L"rx2"));  // the same slot on another receiver is another device
     }
 
-    // Edges per field, for decoders whose frames carry a reading (none registered yet).
+    // Optional signal fields are edge-triggered: an unchanged charge state is not reported twice.
     {
         SignalEdges edges;
         DeviceSignal r;
