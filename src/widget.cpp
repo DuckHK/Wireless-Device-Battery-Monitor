@@ -2401,8 +2401,18 @@ void SetBeforeApps(bool on) {
 }
 
 void SetMonitorChoice(const std::wstring& choice) {
-    g_choice = choice.empty() ? L"all" : choice;
-    SyncMirrors();  // adds, removes or hides strips right away
+    (void)choice;  // the target build has a fixed display: Windows DISPLAY1
+    g_choice = L"main";
+    for (HWND bar : SecondaryTaskbars()) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
+        if (mon && GetMonitorInfoW(mon, &mi) && _wcsicmp(mi.szDevice, L"\\\\.\\DISPLAY1") == 0) {
+            g_choice = MonitorId(bar);
+            break;
+        }
+    }
+    SyncMirrors();  // use the DISPLAY1 taskbar only
     if (g_wnd) Reposition();
 }
 
