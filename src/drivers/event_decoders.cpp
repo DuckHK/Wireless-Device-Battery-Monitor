@@ -3,31 +3,22 @@
 namespace {
 class MchoseKeyboardEventDecoder final : public IHidEventDecoder {
 public:
-    MchoseKeyboardEventDecoder(USHORT page, USHORT usage) : page_(page), usage_(usage) {}
-
-    const wchar_t* Name() const override { return L"MCHOSE keyboard battery"; }
-
-    const EventChannel& Channel() const override {
-        static EventChannel channels[2];
-        static bool initialized = false;
-        if (!initialized) {
-            channels[0].vid = channels[1].vid = 0x3837;
-            channels[0].pids = channels[1].pids = { 0x3033 };
-            channels[0].usagePage = 0x0001;
-            channels[0].usages = { 0x0000 };
-            channels[1].usagePage = 0xFF31;
-            channels[1].usages = { 0x0074 };
-            channels[0].minInputLen = channels[1].minInputLen = 5;
-            initialized = true;
-        }
-        return page_ == 0x0001 ? channels[0] : channels[1];
+    MchoseKeyboardEventDecoder() {
+        // Match the proven Python listener exactly: VID 3837, PID 3033, interface_number == 1.
+        // Do not constrain Usage Page / Usage: hidapi's tested script opens every collection on this interface.
+        channel_.vid = 0x3837;
+        channel_.pids = { 0x3033 };
+        channel_.interfaceNumber = 1;
+        channel_.minInputLen = 5;
     }
+
+    const wchar_t* Name() const override { return L"MCHOSE K99 V3 battery events (interface 1)"; }
+    const EventChannel& Channel() const override { return channel_; }
 
     std::optional<DeviceSignal> Decode(const std::uint8_t* frame, std::size_t n) const override {
         if (!frame || n < 5) return std::nullopt;
-        // Windows input reports include the leading report-id byte (0) for this unnumbered collection.
-        // Some capture paths expose the payload without it, so accept both layouts.
-        std::size_t offset = frame[0] == 0 && n >= 6 ? 1 : 0;
+        // Raw hidapi read() data starts with FA. A Windows ReadFile HID report may retain report-id 0.
+        const std::size_t offset = frame[0] == 0 && n >= 6 ? 1 : 0;
         if (n < offset + 5 || frame[offset] != 0xFA || frame[offset + 1] != 0xFB ||
             frame[offset + 2] != 0x07 || frame[offset + 3] > 100)
             return std::nullopt;
@@ -43,19 +34,17 @@ public:
     }
 
 private:
-    USHORT page_;
-    USHORT usage_;
+    EventChannel channel_;
 };
 } // namespace
 
-std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder(USHORT usagePage, USHORT usage) {
-    return std::make_unique<MchoseKeyboardEventDecoder>(usagePage, usage);
+std::unique_ptr<IHidEventDecoder> MakeMchoseKeyboardEventDecoder() {
+    return std::make_unique<MchoseKeyboardEventDecoder>();
 }
 
 std::vector<std::unique_ptr<IHidEventDecoder>> HidEventDecoders() {
     std::vector<std::unique_ptr<IHidEventDecoder>> v;
     v.push_back(MakeLogitechEventDecoder());
-    v.push_back(MakeMchoseKeyboardEventDecoder(0x0001, 0x0000));
-    v.push_back(MakeMchoseKeyboardEventDecoder(0xFF31, 0x0074));
+    v.push_back(MakeMchoseKeyboardEventDecoder());
     return v;
 }
