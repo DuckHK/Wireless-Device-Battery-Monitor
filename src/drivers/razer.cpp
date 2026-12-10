@@ -11,10 +11,11 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <mutex>
 
 namespace {
 
-SRWLOCK g_razerProtocolLock = SRWLOCK_INIT;
+std::mutex g_razerProtocolLock;
 
 BYTE KeyboardBatteryTid(USHORT pid) {
     // OpenRazer razerkbd_driver.c: razer_attr_read_charge_level / charge_status.
@@ -168,7 +169,7 @@ void SetBatteryReading(DeviceStatus& s, HidDev& d, BYTE tid, Rz res, const std::
 }  // namespace
 
 void PollRazer(PollContext& ctx) {
-    AcquireSRWLockExclusive(&g_razerProtocolLock);
+    std::lock_guard<std::mutex> protocolLock(g_razerProtocolLock);
     struct LastReading { std::wstring path; DeviceStatus status; };
     static std::map<USHORT, LastReading> lastGood;
     for (auto it = lastGood.begin(); it != lastGood.end();) {
@@ -294,12 +295,12 @@ void PollRazer(PollContext& ctx) {
             break;
         }
     }
-    ReleaseSRWLockExclusive(&g_razerProtocolLock);
+
 }
 
 std::vector<std::pair<std::wstring, bool>> PollRazerChargingStates() {
     std::vector<std::pair<std::wstring, bool>> out;
-    AcquireSRWLockExclusive(&g_razerProtocolLock);
+    std::lock_guard<std::mutex> protocolLock(g_razerProtocolLock);
     for (const HidColl& c : EnumHid()) {
         if (c.vid != 0x1532 || (c.pid != 0x00E2 && c.pid != 0x00E3) || c.featLen() != 91)
             continue;
@@ -311,6 +312,6 @@ std::vector<std::pair<std::wstring, bool>> PollRazerChargingStates() {
             out.push_back({ L"razer:" + Hex4(c.pid), args[1] == 1 });
         }
     }
-    ReleaseSRWLockExclusive(&g_razerProtocolLock);
+
     return out;
 }
