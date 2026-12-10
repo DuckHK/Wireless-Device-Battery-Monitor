@@ -70,7 +70,7 @@ int main() {
 
     // The registered Logitech decoder: only the HID++ receiver collections and reports.
     auto decoders = HidEventDecoders();
-    assert(decoders.size() == 1);
+    assert(decoders.size() == 3);
     const IHidEventDecoder& d = *decoders[0];
     const EventChannel& ch = d.Channel();
     assert(ch.Matches(Coll(0x046D, 0xFF00, 0x0001, 7)));
@@ -83,6 +83,25 @@ int main() {
     assert(s && s->subject == L"2" && s->present == true && s->what == L"device 2 connected");
     assert(!s->percent && !s->charging);  // a connection hint, not a reading
     assert(!d.Decode(battery.data(), battery.size()));
+
+    // MCHOSE 3837:3033 passive battery push: report-id-prefixed and payload-only captures.
+    {
+        const IHidEventDecoder& mchose = *decoders[1];
+        const EventChannel& mchoseChannel = mchose.Channel();
+        assert(mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0xFF31, 0x0074, 65)));
+        Bytes charging = { 0x00, 0xFA, 0xFB, 0x07, 88, 1 };
+        auto signal = mchose.Decode(charging.data(), charging.size());
+        assert(signal && signal->deviceKey == L"mchose:3837:3033");
+        assert(signal->percent == 88 && signal->charging == true);
+        Bytes unplugged = { 0xFA, 0xFB, 0x07, 87, 0 };
+        signal = mchose.Decode(unplugged.data(), unplugged.size());
+        assert(signal && signal->percent == 87 && signal->charging == false);
+        assert(!mchose.Decode(on.data(), on.size()));
+        const IHidEventDecoder& fallback = *decoders[2];
+        assert(fallback.Channel().Matches(Coll(0x3837, 0xFF31, 0x0074, 65)));
+        assert(!fallback.Channel().Matches(Coll(0x3837, 0x0001, 0x0000, 65)));
+    }
 
     // Edges, from the capture on a PRO X 2 DEX (receiver C54D) with openlogi running: openlogi
     // re-announces (flags 0x22) every few seconds; only the real off (0x62) and on (0xA2) count.
