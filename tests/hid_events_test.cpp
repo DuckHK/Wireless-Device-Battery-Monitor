@@ -8,9 +8,10 @@
 
 using Bytes = std::vector<std::uint8_t>;
 
-HidColl Coll(USHORT vid, USHORT page, USHORT usage, USHORT inLen, int iface = -1) {
+HidColl Coll(USHORT vid, USHORT page, USHORT usage, USHORT inLen, int iface = -1, USHORT pid = 0) {
     HidColl c;
     c.vid = vid;
+    c.pid = pid;
     c.caps.UsagePage = page;
     c.caps.Usage = usage;
     c.caps.InputReportByteLength = inLen;
@@ -89,13 +90,13 @@ int main() {
     {
         const IHidEventDecoder& mchose = *decoders[1];
         const EventChannel& mchoseChannel = mchose.Channel();
-        assert(mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 1)));
-        assert(mchoseChannel.Matches(Coll(0x3837, 0xFF31, 0x0074, 64, 1))); // the tested script does not filter usage
-        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 0)));
-        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, -1)));
-        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 2)));
-        assert(!mchoseChannel.Matches(Coll(0x046D, 0x0001, 0x0000, 65, 1)));
-        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 4, 1)));
+        assert(mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 1, 0x3033)));
+        assert(mchoseChannel.Matches(Coll(0x3837, 0xFF31, 0x0074, 64, 1, 0x3033))); // the tested script does not filter usage
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 0, 0x3033)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, -1, 0x3033)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 65, 2, 0x3033)));
+        assert(!mchoseChannel.Matches(Coll(0x046D, 0x0001, 0x0000, 65, 1, 0x3033)));
+        assert(!mchoseChannel.Matches(Coll(0x3837, 0x0001, 0x0000, 4, 1, 0x3033)));
 
         // The uploaded hidapi script receives payload-only bytes from read(64).
         Bytes charging = { 0xFA, 0xFB, 0x07, 88, 1 };
